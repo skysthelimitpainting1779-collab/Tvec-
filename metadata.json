@@ -1,0 +1,6 @@
+{
+  "name": "OntoThread",
+  "description": "Sequential text message thread ingestion pipeline that extracts entities, relationships, and auto-builds evolving knowledge ontologies.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

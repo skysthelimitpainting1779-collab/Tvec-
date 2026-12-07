@@ -1,0 +1,229 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidPrivateProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 320
+        && (!('displayName' in data) || data.displayName == null || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('photoURL' in data) || data.photoURL == null || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreferences(data, userId) {
+      return data.keys().hasAll(['ownerId', 'engine', 'autoSyncRelate', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'activeThreadId', 'engine', 'autoSyncRelate', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && (!('activeThreadId' in data) || data.activeThreadId == null || (data.activeThreadId is string && data.activeThreadId.size() <= 128))
+        && data.engine in ['local', 'gemini']
+        && data.autoSyncRelate is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPipelineMap(ps) {
+      return ps is map
+        && ps.keys().hasAll(['nodes', 'edges', 'classes', 'predicates', 'deltas', 'processedCount'])
+        && ps.keys().hasOnly(['nodes', 'edges', 'classes', 'predicates', 'deltas', 'processedCount', 'highlights'])
+        && ps.nodes is map
+        && ps.edges is map
+        && ps.classes is map
+        && ps.predicates is map
+        && ps.deltas is list && ps.deltas.size() <= 500
+        && (ps.deltas.size() == 0 || ps.deltas[0] is map)
+        && ps.processedCount is int && ps.processedCount >= 0 && ps.processedCount <= 50000
+        && (!('highlights' in ps) || ps.highlights == null || ps.highlights is map);
+    }
+
+    function isValidWorkspaceThread(data, userId, threadId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'threadId',
+          'title',
+          'domain',
+          'description',
+          'revision',
+          'engine',
+          'messages',
+          'pipelineState',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'threadId',
+          'title',
+          'domain',
+          'description',
+          'revision',
+          'engine',
+          'messages',
+          'pipelineState',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.threadId == threadId
+        && isValidId(data.threadId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.domain is string && data.domain.size() <= 80
+        && data.description is string && data.description.size() <= 500
+        && data.revision is int && data.revision >= 0
+        && data.engine in ['local', 'gemini']
+        && data.messages is list && data.messages.size() <= 500
+        && (data.messages.size() == 0 || (data.messages[0] is map && data.messages[0].text is string && data.messages[0].text.size() <= 4000))
+        && isValidPipelineMap(data.pipelineState)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Private User Profile (PII Isolation)
+    match /users/{userId}/private/profile {
+      allow get: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId);
+
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidPrivateProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidPrivateProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt'])
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. Owner Workspace Preferences
+    match /users/{userId}/preferences/settings {
+      allow get: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId);
+
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserPreferences(incoming(), userId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserPreferences(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['activeThreadId', 'engine', 'autoSyncRelate', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // 3. Synchronized Workspace Threads & Knowledge Graphs
+    match /users/{userId}/threads/{threadId} {
+      allow get: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidId(threadId);
+
+      // Secure list query: no get()/exists() calls, strictly enforces resource.data.ownerId
+      allow list: if isVerifiedUser()
+        && isOwner(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidId(threadId)
+        && isValidWorkspaceThread(incoming(), userId, threadId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidId(threadId)
+        && isValidWorkspaceThread(incoming(), userId, threadId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().threadId == existing().threadId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Full thread / pipeline graph sync
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'domain',
+            'description',
+            'revision',
+            'engine',
+            'messages',
+            'pipelineState',
+            'updatedAt'
+          ]) ||
+          // Action 2: Metadata-only update
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'domain',
+            'description',
+            'revision',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(threadId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}
